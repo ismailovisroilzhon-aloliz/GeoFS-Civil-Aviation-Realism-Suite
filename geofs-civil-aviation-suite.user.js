@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GeoFS Civil Aviation Realism Suite
 // @namespace    https://github.com/geofs-civil-suite
-// @version      2.1.0
-// @description  Civil aviation realism for GeoFS: GPWS with predictive terrain awareness, takeoff gear-up warning, MP3 cockpit audio through a Web Audio speaker chain, TCAS traffic, stabilised-approach monitor, spoiler arming, flight-plan dispatch and landing debrief. Telemetry only: no WebGL or shader changes.
+// @version      2.2.0
+// @description  Civil aviation realism for GeoFS, for commercial airliners only: GPWS with predictive terrain awareness, takeoff gear-up warning, cockpit audio, TCAS traffic, stabilised-approach monitor, spoiler arming, flight-plan progress and landing debrief. Other aircraft get a statistics-only panel. Telemetry only: no WebGL or shader changes.
 // @author       ismailovisroilzhon-aloliz
 // @license      MIT
 // @match        https://www.geo-fs.com/geofs.php*
@@ -14,7 +14,7 @@
 // ==/UserScript==
 
 /*
- * GeoFS Civil Aviation Realism Suite v2.1.0
+ * GeoFS Civil Aviation Realism Suite v2.2.0
  *
  * Design rules
  *  - Read-only access to GeoFS telemetry (geofs.animation.values, geofs.aircraft.instance,
@@ -24,16 +24,23 @@
  *  - Missing data is "unknown", never zero, and the related alerts stay silent.
  *  - Each module runs inside a guard: repeated errors pause that module, not the whole suite.
  *
+ * Aircraft scope (new in 2.2.0):
+ *   Alerts, callouts, voices, TCAS and scoring run ONLY for aircraft recognised as commercial airliners
+ *   (see AircraftProfile). Every other aircraft (Cessna, other light aircraft, fighters, helicopters...) gets no
+ *   alerts and no restrictions; Alt+Shift+H just opens a statistics-only panel. A per-aircraft override in the
+ *   panel (MORE > "Alerts for this aircraft") lets you turn alerts on for an airliner the name list does not know.
+ *
  * Audio priority bands (AudioManager.band):
  *   band 3 (priority >= 80)  critical: PULL UP, TERRAIN, GEAR, sink rate, TCAS RA
  *   band 2 (priority 40-79)  flight operation callouts: 80 kt, V1, Rotate, positive rate, altitudes, TCAS TA
  *   band 1 (priority < 40)   system notifications: configuration alerts, cabin PA
  *
- * Audio: all sounds and voices are MP3 files streamed from REPO_RAW_BASE (see section 5) and played through
- *        a Web Audio DSP chain. Set REPO_RAW_BASE before use. GeoFSCivSuite.audioReport() lists missing files.
+ * Audio: sounds and voices are MP3 files streamed from REPO_RAW_BASE (section 5) through a Web Audio DSP chain.
+ *        If a spoken clip is missing, the browser's built-in speech reads the phrase instead (setting
+ *        "Browser speech if a voice clip is missing"). GeoFSCivSuite.audioReport() lists what loaded.
  *
  * Console helpers:  GeoFSCivSuite.debug()  .audioReport()  .probeFlightPlan()  .probeTerrain()  .exportLog()  .destroy()
- * Shortcuts:        Shift+B arm/disarm spoilers     Alt+Shift+H show/hide the HUD
+ * Shortcuts:        Shift+B arm/disarm spoilers (airliners only)     Alt+Shift+H show/hide the HUD
  */
 (function () {
   'use strict';
@@ -48,12 +55,13 @@
   /* ==========================================================================
    * 1. Constants and small utilities
    * ======================================================================== */
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.0';
   const TAG = '[CivSuite]';
   const SETTINGS_KEY = 'geofsCivSuite.settings.v2';
   const LEGACY_SETTINGS_KEY = 'geofsCivSuite.settings.v1';
   const VSPEEDS_KEY = 'geofsCivSuite.vspeeds.v1';
   const HISTORY_KEY = 'geofsCivSuite.history.v1';
+  const OVERRIDE_KEY = 'geofsCivSuite.aircraftOverride.v1';
 
   const M_TO_FT = 3.280839895;
   const FT_TO_M = 0.3048;
@@ -182,6 +190,7 @@
     hudY: -1,
     voice: true,
     volume: 0.9,
+    speechFallback: true,    // read a phrase with browser speech when its MP3 clip is missing
     callouts: true,
     gpws: true,
     terrainAhead: true,      // use forward terrain sampling when GeoFS exposes it and it validates
@@ -257,6 +266,74 @@
   }
 
   /* ==========================================================================
+   * 2b. Aircraft profile: which aircraft the alerts apply to
+   * ======================================================================== */
+  /**
+   * Non-airliners are excluded FIRST (military, light aircraft, business jets, helicopters, gliders),
+   * then a name list of commercial airliners is applied. Anything the lists do not recognise is treated as
+   * "not a supported airliner" (alerts off) and can be switched on per aircraft from the panel.
+   * The names come from GeoFS aircraft records (for example "Boeing 737-700"); community aircraft may use
+   * other names, which is what the per-aircraft override is for.
+   */
+  const NON_AIRLINER_RE = new RegExp('\\b(?:' + [
+    // military and display aircraft
+    'f[-\\s]?(?:4|5|14|15|16|18|22|35|86|104|117)[a-z]?', 'f\\/?a[-\\s]?18', 'a[-\\s]?(?:4|6|7|10)', 'av[-\\s]?8', 'harrier',
+    'mig[-\\s]?\\d+', 'su[-\\s]?\\d+', 'sukhoi su', 'eurofighter', 'typhoon', 'rafale', 'gripen', 'tornado', 'mirage',
+    'jaguar', 'hawk', 'tejas', 'b[-\\s]?(?:1b?|2|17|24|29|52)', 'c[-\\s]?(?:5|17|130|141)', 'kc[-\\s]?(?:10|46|135)',
+    'p[-\\s]?(?:3|8|51)', 't[-\\s]?(?:6|38|45)', 'u[-\\s]?2', 'sr[-\\s]?71', 'blue angels', 'thunderbirds', 'spitfire',
+    'bf[-\\s]?109', 'corsair', 'mustang', 'hurricane', 'lancaster', 'tu[-\\s]?(?:22|95|160)',
+    // light aircraft and business jets
+    'cessna', 'piper', 'cirrus', 'beech', 'bonanza', 'mooney', 'diamond', 'da[-\\s]?\\d{2}', 'robin', 'extra',
+    'pitts', 'zlin', 'decathlon', 'cub', 'aerocat', 'tbm', 'pilatus', 'king ?air', 'citation', 'learjet', 'gulfstream',
+    'falcon', 'challenger', 'global', 'phenom', 'legacy', 'hondajet', 'sr[-\\s]?22', 'cherokee', 'skyhawk', 'skylane',
+    'caravan', 'kodiak', 'stinson', 'aeronca', 'ultralight',
+    // helicopters, gliders, balloons, drones
+    'glider', 'sailplane', 'balloon', 'helicopter', 'heli', 'robinson', 'r22', 'r44', 'bell', 'uh[-\\s]?\\d+',
+    'ah[-\\s]?\\d+', 'chinook', 'apache', 'black ?hawk', 'seahawk', 'osprey', 'mi[-\\s]?\\d+', 'ka[-\\s]?\\d+',
+    'ec[-\\s]?\\d+', 'drone', 'uav',
+  ].join('|') + ')\\b', 'i');
+
+  const AIRLINER_RE = new RegExp([
+    'boeing', '\\bb[-\\s]?7[0-9]7\\b', '\\b7[0-9]7\\b', 'airbus', '\\ba[-\\s]?3\\d{2}\\b', '\\ba[-\\s]?2[0-3]\\d\\b',
+    'embraer', '\\berj', '\\be[-\\s]?jet', '\\be[-\\s]?1[79]\\d\\b', '\\be[-\\s]?2[79]\\d\\b', 'crj', 'canadair rj',
+    '\\batr[-\\s]?\\d', '\\bdash[-\\s]?8', 'dhc[-\\s]?8', '\\bq[-\\s]?400', '\\bsaab[-\\s]?(?:340|2000)', 'fokker',
+    '\\bmd[-\\s]?(?:11|8\\d|9\\d)', '\\bdc[-\\s]?(?:3|6|7|8|9|10)\\b', 'tupolev', '\\btu[-\\s]?\\d{2,3}', 'ilyushin',
+    '\\bil[-\\s]?\\d{2,3}', 'concorde', 'comac', '\\bc9[12]9\\b', 'arj21', 'superjet', '\\bssj', 'bae[-\\s]?146',
+    'avro rj', '\\brj[-\\s]?\\d{2}', 'l[-\\s]?1011', 'tristar', 'vickers', 'vc[-\\s]?10', 'caravelle', 'trident',
+    '\\ban[-\\s]?(?:12|24|26|72|74|124|140|148|158|225)\\b', 'antonov', '\\byak[-\\s]?(?:40|42)\\b',
+  ].join('|'), 'i');
+
+  function classifyAircraft(name) {
+    const n = String(name || '');
+    if (!n || /^unknown/i.test(n)) return { civil: false, reason: 'aircraft not recognised' };
+    if (NON_AIRLINER_RE.test(n)) return { civil: false, reason: 'not a commercial airliner' };
+    if (AIRLINER_RE.test(n)) return { civil: true, reason: 'commercial airliner' };
+    return { civil: false, reason: 'not a recognised airliner' };
+  }
+
+  class AircraftProfile {
+    constructor() {
+      const m = Store.get(OVERRIDE_KEY, {});
+      this.overrides = m && typeof m === 'object' ? m : {};
+      this.cache = { key: null, auto: null };
+    }
+    evaluate(key, name) {
+      if (this.cache.key !== key) this.cache = { key, auto: classifyAircraft(name) };
+      const auto = this.cache.auto;
+      const ov = typeof this.overrides[key] === 'boolean' ? this.overrides[key] : null;
+      return {
+        enabled: ov != null ? ov : auto.civil,
+        auto: auto.civil, reason: auto.reason, overridden: ov != null,
+        assumeRetractable: auto.civil,   // recognised airliners have retractable gear; other aircraft must prove it
+      };
+    }
+    setOverride(key, v) {
+      if (v == null) delete this.overrides[key]; else this.overrides[key] = !!v;
+      Store.set(OVERRIDE_KEY, this.overrides);
+    }
+  }
+
+  /* ==========================================================================
    * 3. Telemetry: the only module that reads aircraft state from GeoFS internals
    * ======================================================================== */
   const PHASE = Object.freeze({
@@ -280,6 +357,7 @@
       this.offsetFt = 0;
       this.offsetInit = false;
       this.gearDownRef = null;
+      this.gearMoved = false;
       this.vsGuard = { game: 0, derived: 0, n: 0, useDerived: false };
       this.vsAvg = null;
       this.vsMid = null;
@@ -406,7 +484,7 @@
       }
       const aglFt = rawAgl != null ? Math.max(0, rawAgl - this.offsetFt) : null;
 
-      // Gear: learn which animation value means "down" while standing on the ground
+      // Gear: learn which animation value means "down" while standing on the ground, and whether it ever moves
       if (onGround && gp != null && this.gearDownRef == null) {
         if (gp < 0.1) this.gearDownRef = 0;
         else if (gp > 0.9) this.gearDownRef = 1;
@@ -415,6 +493,7 @@
       if (gp != null && this.gearDownRef != null) {
         const d = Math.abs(gp - this.gearDownRef);
         gearDown = d < 0.1 ? true : d > 0.6 ? false : null; // null = in transit
+        if (d > 0.5) this.gearMoved = true;                   // proof the gear can retract
       }
 
       // Smoothed values, load factor
@@ -442,7 +521,8 @@
         iasKt, gsKt, vsFpm, vsAvgFpm: this.vsAvg, vsMidFpm: this.vsMid, headingDeg: hdg, trackDeg, bankDeg: bank,
         nz: this.nz, nzFast: this.nzFast,
         throttle: thr == null ? 0 : thr,
-        gearDown, flapsOut: fl == null ? null : fl > 0.02, flapsText, spoilerOut: ab == null ? null : ab > 0.1,
+        gearDown, gearMoved: this.gearMoved,
+        flapsOut: fl == null ? null : fl > 0.02, flapsText, spoilerOut: ab == null ? null : ab > 0.1,
         parkingBrake: pb, autopilot: apOn,
         caps: {
           agl: rawAgl != null, ias: iasGame != null, vs: vsGame != null, gear: gp != null,
@@ -603,12 +683,13 @@
 
   /* ==========================================================================
    * 5. Audio: MP3 clips from GitHub, played through a Web Audio cockpit-speaker DSP chain.
-   *    Three priority bands, interruption, stale-item purging. No speechSynthesis, no synthesised tones.
+   *    Three priority bands, interruption, stale-item purging.
+   *    A spoken phrase whose clip is missing is read by the browser's speech engine (optional fallback).
    * ======================================================================== */
   const REPO_RAW_BASE = "https://raw.githubusercontent.com/ismailovisroilzhon-aloliz/GeoFS-Civil-Aviation-Realism-Suite/main/audio";
   const AUDIO_VERSION = '1'; // bump after replacing mp3 files so browsers refetch them
 
-  /** Must match generate-voices.js: lower-case, apostrophes removed, other characters become "-". */
+  /** Must match the voice clip generator: lower-case, apostrophes removed, other characters become "-". */
   const slugify = (t) => String(t).toLowerCase().replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
   /** Every spoken phrase the suite can say. File name = slugify(text) + '.mp3'. */
@@ -662,8 +743,17 @@
       this.cache = new Map();     // file -> AudioBuffer
       this.loading = new Map();   // file -> Promise
       this.failed = new Map();    // file -> performance.now() of the failure
+      this.lastError = '';
       this.preloadStarted = false;
       this.dropped = [];          // recent items that never played, with the reason
+      this.synth = window.speechSynthesis || null;
+      this.voices = [];
+      this.voicePick = undefined;
+      this._onVoices = () => { this.voices = this.synth ? this.synth.getVoices() : []; this.voicePick = undefined; };
+      if (this.synth) {
+        this._onVoices();
+        try { this.synth.addEventListener('voiceschanged', this._onVoices); } catch (_) { /* ignore */ }
+      }
       const names = new Set(VOICE_PHRASES.map((t) => slugify(t) + '.mp3'));
       for (const k of Object.keys(SFX)) names.add(SFX[k].file);
       this.allClips = Array.from(names);
@@ -671,7 +761,12 @@
 
     setTime(now) { this.now = now; }
 
-    _url(file) { return REPO_RAW_BASE + encodeURIComponent(file) + '?v=' + AUDIO_VERSION; }
+    /** REPO_RAW_BASE may or may not end with a slash: always join with exactly one. */
+    _url(file) { return REPO_RAW_BASE.replace(/\/+$/, '') + '/' + encodeURIComponent(file) + '?v=' + AUDIO_VERSION; }
+
+    _canSpeak() {
+      return !!(this.settings.get('speechFallback') && this.synth && typeof SpeechSynthesisUtterance !== 'undefined');
+    }
 
     _drop(item, reason) {
       this.dropped.push({ key: item.key, reason, t: Math.round(this.now) });
@@ -737,6 +832,7 @@
           return buf;
         } catch (e) {
           this.failed.set(file, performance.now());
+          this.lastError = `${file}: ${e && e.message ? e.message : e}`;
           reportError('audio:' + file, e);
           return null;
         } finally { this.loading.delete(file); }
@@ -749,22 +845,23 @@
       const total = this.allClips.length, loaded = this.cache.size;
       const missing = this.allClips.filter((f) => this.failed.has(f)).length;
       const running = !!this.ctx && this.ctx.state === 'running';
+      const fb = this._canSpeak();
       let hint = '';
-      if (!this.configured) hint = 'Audio disabled: set REPO_RAW_BASE in the script.';
-      else if (!running) hint = 'Click anywhere or press a key to enable audio.';
+      if (!running) hint = 'Click anywhere or press a key to enable audio.';
+      else if (!this.configured) hint = 'Clips off (REPO_RAW_BASE not set)' + (fb ? '; using browser speech.' : '.');
       else if (loaded + missing < total) hint = `Loading audio ${loaded}/${total}`;
-      else if (missing) hint = `${missing} audio file(s) missing: run GeoFSCivSuite.audioReport()`;
-      return { ready: running && this.configured, hint, loaded, total, missing };
+      else if (missing) hint = `${missing} of ${total} audio files not found (${this.lastError})${fb ? '; missing voices use browser speech' : ''}. See GeoFSCivSuite.audioReport().`;
+      return { ready: running && (this.configured || fb), hint, loaded, total, missing };
     }
 
     report() {
       const rows = this.allClips.map((file) => ({
         file, state: this.cache.has(file) ? 'loaded' : this.failed.has(file) ? 'MISSING' : 'pending', url: this._url(file),
       }));
-      return { configured: this.configured, base: REPO_RAW_BASE, rows, dropped: this.dropped.slice() };
+      return { configured: this.configured, base: REPO_RAW_BASE, speechFallback: this._canSpeak(), lastError: this.lastError, rows, dropped: this.dropped.slice() };
     }
 
-    /** o: { voice, priority, ttl, key, resumable, pre (SFX name) }. Spoken only if slugify(text).mp3 exists. */
+    /** o: { voice, priority, ttl, key, resumable, pre (SFX name) }. Plays slugify(text).mp3, else browser speech. */
     say(text, o = {}) {
       const voice = o.voice || 'gpws';
       const priority = o.priority ?? 50;
@@ -829,6 +926,11 @@
     }
 
     _stopNodes(item) {
+      if (item.speakTimer) { clearTimeout(item.speakTimer); item.speakTimer = null; }
+      if (item.speaking) {
+        item.speaking = false;
+        try { if (this.synth) this.synth.cancel(); } catch (_) { /* ignore */ }
+      }
       const ctx = this.ctx;
       if (!ctx || !item.nodes) return;
       for (const n of item.nodes) {
@@ -857,6 +959,36 @@
       return { src, g };
     }
 
+    _pickVoice() {
+      if (this.voicePick !== undefined) return this.voicePick;
+      const en = this.voices.filter((v) => /^en/i.test(v.lang));
+      const pool = en.length ? en : this.voices;
+      let pick = null;
+      if (pool.length) {
+        pick = pool.find((v) => /david|daniel|alex|mark|\bmale\b|guy|ryan|george/i.test(v.name)) || pool.find((v) => v.default) || pool[0];
+      }
+      this.voicePick = pick;
+      return pick;
+    }
+
+    _speak(item, finish) {
+      try {
+        const u = new SpeechSynthesisUtterance(item.text);
+        u.lang = 'en-US';
+        u.volume = clamp(this.settings.get('volume'), 0, 1);
+        u.rate = 1.1;
+        u.pitch = 0.9;
+        const voice = this._pickVoice();
+        if (voice) u.voice = voice;
+        const end = () => { item.speaking = false; finish(); };
+        u.onend = end;
+        u.onerror = end;
+        item.speaking = true;
+        if (this.synth.paused) this.synth.resume();
+        this.synth.speak(u);
+      } catch (_) { item.speaking = false; finish(); }
+    }
+
     _play(item) {
       this.current = item;
       const finish = () => {
@@ -867,8 +999,8 @@
         this.pump();
       };
       const ctx = this._ensureCtx();
-      if (!this.configured || !ctx || ctx.state !== 'running') {
-        this._drop(item, !this.configured ? 'REPO_RAW_BASE not set' : 'audio locked (no user gesture yet)');
+      if (!ctx || ctx.state !== 'running') {
+        this._drop(item, 'audio locked (no user gesture yet)');
         finish();
         return;
       }
@@ -877,7 +1009,8 @@
       Promise.all([preDef ? this._load(preDef.file) : null, this._load(item.clip)]).then(([preBuf, mainBuf]) => {
         if (this.current !== item) return;                       // interrupted or cancelled while loading
         if (this.now - item.born > item.ttl) { this._drop(item, 'stale after load'); finish(); return; }
-        if (!preBuf && !mainBuf) { this._drop(item, 'clip missing: ' + item.clip); finish(); return; }
+        const speakIt = !mainBuf && item.type === 'voice' && this._canSpeak();
+        if (!preBuf && !mainBuf && !speakIt) { this._drop(item, 'clip missing: ' + item.clip); finish(); return; }
         this.master.gain.setTargetAtTime(clamp(this.settings.get('volume'), 0, 1), ctx.currentTime, 0.01);
         const t0 = ctx.currentTime + 0.02;
         const nodes = [];
@@ -894,6 +1027,14 @@
         }
         item.nodes = nodes;
         clearTimeout(item.watchdog);
+        if (speakIt) {
+          // The MP3 for this phrase is missing: read it with the browser's speech engine after the lead-in sound.
+          const delayMs = preBuf ? Math.max(0, preBuf.duration * 1000 - 100) : 0;
+          item.watchdog = setTimeout(finish, delayMs + 2500 + item.text.length * 100);
+          const run = () => { item.speakTimer = null; if (this.current === item) this._speak(item, finish); };
+          if (delayMs > 0) item.speakTimer = setTimeout(run, delayMs); else run();
+          return;
+        }
         item.watchdog = setTimeout(finish, Math.max(50, (endAt - ctx.currentTime) * 1000 + 120));
       });
     }
@@ -909,6 +1050,7 @@
 
     destroy() {
       this.cancelAll();
+      if (this.synth) { try { this.synth.removeEventListener('voiceschanged', this._onVoices); } catch (_) { /* ignore */ } }
       if (this.ctx) { try { this.ctx.close(); } catch (_) { /* ignore */ } }
       this.ctx = null;
     }
@@ -1460,10 +1602,11 @@
    * Takeoff gear-retraction warning.
    * Armed by a real liftoff (not by a bounce, which the phase machine reports separately), disarmed by
    * touchdown or go-around. Warns only while the gear is CONFIRMED down; unknown or in-transit gear
-   * state never triggers and silences the warning.
+   * state never triggers and silences the warning. It also needs proof that the gear can retract: the
+   * aircraft is a recognised airliner, or its gear has been seen moving (fixed-gear aircraft never warn).
    */
   class TakeoffGearMonitor {
-    constructor(d) { Object.assign(this, { audio: d.audio, settings: d.settings, bus: d.bus, scoring: d.scoring }); this.reset(); }
+    constructor(d) { Object.assign(this, { audio: d.audio, settings: d.settings, bus: d.bus, scoring: d.scoring, assumeRetractable: d.assumeRetractable || (() => false) }); this.reset(); }
 
     reset() {
       this.armed = false; this.active = false; this.liftoffT = 0; this.lastSay = -1e9;
@@ -1482,6 +1625,7 @@
     tick(s, phase, now) {
       if (!this.armed || !this.settings.get('gpws') || !this.settings.get('gearUpWarning')) { this._stop(); return; }
       if (s.onGround) { this._stop(); return; }                    // brief ground contact pauses, touchdown disarms
+      if (!(this.assumeRetractable() || s.gearMoved)) { this._stop(); return; }  // fixed gear: nothing to retract
       if (s.gearDown !== true) { this._stop(); return; }           // retracted, in transit or unknown: no warning
       const agl = s.aglFt;
       const climbing = agl != null && agl > 50 && s.vsFpm > 150;
@@ -2169,6 +2313,7 @@
   }
   const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const setCls = (node, cls) => { if (node.className !== cls) node.className = cls; };
+  const setHidden = (node, hidden) => { if (node.hidden !== hidden) node.hidden = hidden; };
 
   class Hud {
     constructor(suite) {
@@ -2196,6 +2341,7 @@
 
       r.banner = el('div', { class: 'banner', role: 'alert', hidden: true });
       r.waiting = el('div', { class: 'sec dim', text: 'Waiting for GeoFS telemetry...' });
+      r.unsup = el('div', { class: 'sec dim', text: '', hidden: true });
 
       const cell = (label) => { const b = el('span', { class: 'big', text: '--' }); return { b, node: el('div', {}, [el('span', { class: 'lbl', text: label }), b]) }; };
       const cAgl = cell('RA FT'), cIas = cell('IAS KT'), cVs = cell('V/S FPM');
@@ -2205,6 +2351,7 @@
       const chip = (label) => { const v = el('span', { class: 'v dim', text: '--' }); return { v, node: el('div', {}, [el('span', { class: 'lbl', text: label }), v]) }; };
       const cGear = chip('GEAR'), cFlaps = chip('FLAPS'), cBrake = chip('PARK BRK'), cAp = chip('A/P'), cTerr = chip('TERRAIN'), cCfg = chip('CONFIG');
       r.gear = cGear.v; r.flaps = cFlaps.v; r.brake = cBrake.v; r.ap = cAp.v; r.terr = cTerr.v; r.cfgw = cCfg.v;
+      r.chipTerr = cTerr.node; r.chipCfg = cCfg.node;
       const cfg = el('div', { class: 'cfg' }, [cGear.node, cFlaps.node, cBrake.node, cAp.node, cTerr.node, cCfg.node]);
 
       r.route = el('div', { class: 'rt', text: 'NO FLIGHT PLAN LOADED' });
@@ -2213,7 +2360,7 @@
       const planSec = el('div', { class: 'sec', 'aria-label': 'Flight plan' }, [el('span', { class: 'lbl', text: 'FLIGHT PLAN' }), r.route, r.meta, r.dist]);
 
       r.traffic = el('ul', { class: 'tfc', 'aria-label': 'Traffic' });
-      const tfcSec = el('div', { class: 'sec', 'aria-label': 'TCAS traffic' }, [el('span', { class: 'lbl', text: 'TCAS' }), r.traffic]);
+      r.tfcSec = el('div', { class: 'sec', 'aria-label': 'TCAS traffic' }, [el('span', { class: 'lbl', text: 'TCAS' }), r.traffic]);
 
       // Secondary information (collapsed by default)
       r.score = el('div', { text: '' });
@@ -2252,11 +2399,18 @@
       r.audioHint = el('div', { class: 'hint', text: '', role: 'status' });
       r.log = el('ul', { class: 'log', 'aria-live': 'polite', 'aria-label': 'Event log' });
 
-      const settingsBox = el('details', {}, [
+      // Per-aircraft alerts switch (always visible so an unrecognised airliner can be enabled)
+      r.chkAircraft = el('input', { type: 'checkbox', 'aria-label': 'Alerts for this aircraft' });
+      r.chkAircraft.addEventListener('change', () => this.suite.setAircraftEnabled(r.chkAircraft.checked));
+      r.profLbl = el('span', { text: 'Alerts for this aircraft' });
+      const profRow = el('label', {}, [r.profLbl, r.chkAircraft]);
+
+      r.settingsBox = el('details', {}, [
         el('summary', { text: 'SETTINGS' }),
         el('div', { class: 'more' }, [
           chk('voice', 'Voice and sounds'),
           el('label', {}, [el('span', { text: 'Volume' }), r.volume]),
+          chk('speechFallback', 'Browser speech if a clip is missing'),
           chk('callouts', 'Callouts'),
           chk('gpws', 'GPWS and config warnings'),
           chk('terrainAhead', 'Forward terrain probe'),
@@ -2271,16 +2425,14 @@
           el('label', {}, [el('span', { text: 'VR (kt)' }), r.vr]),
         ]),
       ]);
+      r.btnRow = el('div', { class: 'row' }, [r.btnSpoil, r.btnCopy, r.btnTest]);
+      r.moreAlertOnly = [r.score, r.comfortNote, r.vspd, r.landing, r.btnRow, r.audioHint, r.log];
       const moreBox = el('details', {}, [
         el('summary', { text: 'MORE' }),
-        el('div', { class: 'more' }, [
-          r.score, r.comfortNote, r.vspd, r.landing,
-          el('div', { class: 'row' }, [r.btnSpoil, r.btnCopy, r.btnTest]),
-          r.caps, r.audioHint, r.log,
-        ]),
+        el('div', { class: 'more' }, [profRow, r.score, r.comfortNote, r.vspd, r.landing, r.btnRow, r.caps, r.audioHint, r.log]),
       ]);
 
-      r.body = el('div', { class: 'body' }, [r.banner, r.waiting, pfd, cfg, planSec, tfcSec, moreBox, settingsBox]);
+      r.body = el('div', { class: 'body' }, [r.banner, r.waiting, r.unsup, pfd, cfg, planSec, r.tfcSec, moreBox, r.settingsBox]);
       r.panel = el('div', { class: 'panel', role: 'region', 'aria-label': 'GeoFS Civil Aviation Realism Suite' }, [r.bar, r.body]);
       r.strip = el('div', { class: 'strip', role: 'alert', hidden: true });
       this.root.append(style, r.panel, r.strip);
@@ -2347,7 +2499,7 @@
     applyVisibility() {
       const s = this.suite.settings, r = this.r;
       const collapsed = s.get('hudCollapsed');
-      r.panel.hidden = !s.get('hudVisible');
+      r.panel.hidden = !this.suite.hudWanted();
       r.body.hidden = collapsed;
       r.btnCollapse.setAttribute('aria-expanded', String(!collapsed));
       r.btnCollapse.textContent = collapsed ? '▸' : '▾';
@@ -2372,21 +2524,34 @@
       const r = this.r;
       const top = m.warnings.length ? m.warnings[0] : null;
 
-      // Warning strip: independent of the panel, shown whenever the panel is hidden or collapsed
+      // Warning strip: independent of the panel, shown whenever the panel is hidden or collapsed.
+      // Aircraft without alerts never have warnings, so only an info toast can appear for them.
       const panelOpen = !r.panel.hidden && !this.suite.settings.get('hudCollapsed');
       let strip = null;
       if (this.toastMsg && m.now < this.toastMsg.until) strip = { level: 'info', text: this.toastMsg.text };
       else if (top && !panelOpen) strip = { level: top.level, text: top.text + (m.warnings.length > 1 ? ` +${m.warnings.length - 1}` : '') };
-      r.strip.hidden = !strip;
+      setHidden(r.strip, !strip);
       if (strip) { setText(r.strip, strip.text); setCls(r.strip, 'strip ' + strip.level); }
 
       if (r.panel.hidden) return;
       setText(r.phase, m.phase || '--');
-      r.waiting.hidden = !m.waiting;
+      setHidden(r.waiting, !m.waiting);
       if (r.body.hidden) return;
 
+      // Statistics-only mode for aircraft that do not get alerts
+      const en = m.enabled;
+      setHidden(r.tfcSec, !en);
+      setHidden(r.chipTerr, !en);
+      setHidden(r.chipCfg, !en);
+      setHidden(r.settingsBox, !en);
+      for (const n of r.moreAlertOnly) setHidden(n, !en);
+      setHidden(r.unsup, en || m.waiting);
+      if (!en && !m.waiting) setText(r.unsup, `ALERTS OFF · ${m.aircraft}: ${m.profile.reason}`);
+      setText(r.profLbl, en ? 'Alerts for this aircraft' : 'Enable alerts for this aircraft');
+      if (this.root.activeElement !== r.chkAircraft && r.chkAircraft.checked !== en) r.chkAircraft.checked = en;
+
       if (top) { setText(r.banner, top.text + (m.warnings.length > 1 ? `  (+${m.warnings.length - 1})` : '')); setCls(r.banner, 'banner ' + top.level); }
-      r.banner.hidden = !top;
+      setHidden(r.banner, !top);
 
       const s = m.snap;
       if (s) {
@@ -2409,10 +2574,12 @@
         const ap = s.autopilot;
         setText(r.ap, ap == null ? 'N/A' : ap ? 'ENGAGED' : 'OFF'); setCls(r.ap, 'v ' + (ap == null ? 'dim' : ap ? 'g' : ''));
       }
-      const tl = m.terrainLevel;
-      setText(r.terr, tl >= 3 ? 'PULL UP' : tl === 2 ? 'WARNING' : tl === 1 ? 'CAUTION' : m.terrainMode);
-      setCls(r.terr, 'v ' + (tl >= 2 ? 'r' : tl === 1 ? 'a' : m.terrainMode === 'FWD' ? 'g' : 'dim'));
-      setText(r.cfgw, m.configWarn ? 'CHECK' : 'OK'); setCls(r.cfgw, 'v ' + (m.configWarn ? 'a' : 'g'));
+      if (en) {
+        const tl = m.terrainLevel;
+        setText(r.terr, tl >= 3 ? 'PULL UP' : tl === 2 ? 'WARNING' : tl === 1 ? 'CAUTION' : m.terrainMode);
+        setCls(r.terr, 'v ' + (tl >= 2 ? 'r' : tl === 1 ? 'a' : m.terrainMode === 'FWD' ? 'g' : 'dim'));
+        setText(r.cfgw, m.configWarn ? 'CHECK' : 'OK'); setCls(r.cfgw, 'v ' + (m.configWarn ? 'a' : 'g'));
+      }
 
       // Flight plan: only what GeoFS actually provides
       const p = m.plan;
@@ -2424,45 +2591,46 @@
         setText(r.route, 'NO FLIGHT PLAN LOADED'); setText(r.meta, ''); setText(r.dist, '');
       }
 
-      // Traffic
-      const list = m.tcas.contacts;
-      const sig = list.map((c) => `${c.id}${c.status}${Math.round(c.rangeNm * 10)}${Math.round(c.relAltFt / 100)}`).join('|');
-      if (sig !== this._trafficSig) {
-        this._trafficSig = sig;
-        r.traffic.textContent = '';
-        if (!list.length) r.traffic.appendChild(el('li', { class: 'dim', text: 'NO TRAFFIC' }));
-        for (const c of list) {
-          const hour = Math.round(c.relBearing / 30) || 12;
-          const alt = Math.round(c.relAltFt / 100);
-          const altText = alt === 0 ? 'LEVEL' : `${alt > 0 ? '+' : '-'}${String(Math.abs(alt)).padStart(2, '0')}`;
-          r.traffic.appendChild(el('li', { class: 'st-' + c.status }, [
-            el('span', { text: c.callsign.slice(0, 10) }),
-            el('span', { text: `${hour}H ${c.rangeNm.toFixed(1)} ${altText} ${c.status}` }),
-          ]));
+      if (en) {
+        // Traffic
+        const list = m.tcas.contacts;
+        const sig = list.map((c) => `${c.id}${c.status}${Math.round(c.rangeNm * 10)}${Math.round(c.relAltFt / 100)}`).join('|');
+        if (sig !== this._trafficSig) {
+          this._trafficSig = sig;
+          r.traffic.textContent = '';
+          if (!list.length) r.traffic.appendChild(el('li', { class: 'dim', text: 'NO TRAFFIC' }));
+          for (const c of list) {
+            const hour = Math.round(c.relBearing / 30) || 12;
+            const alt = Math.round(c.relAltFt / 100);
+            const altText = alt === 0 ? 'LEVEL' : `${alt > 0 ? '+' : '-'}${String(Math.abs(alt)).padStart(2, '0')}`;
+            r.traffic.appendChild(el('li', { class: 'st-' + c.status }, [
+              el('span', { text: c.callsign.slice(0, 10) }),
+              el('span', { text: `${hour}H ${c.rangeNm.toFixed(1)} ${altText} ${c.status}` }),
+            ]));
+          }
         }
-      }
 
-      // Secondary
-      setText(r.score, `Score ${Math.round(m.flightScore)}/100 · Comfort ${Math.round(m.comfort)}% ${m.comfortLabel}`);
-      setText(r.comfortNote, m.comfortReason || '');
-      const vsp = m.vspeeds;
-      setText(r.vspd, vsp.vr > 0 ? `V1 ${vsp.v1} · VR ${vsp.vr}${vsp.auto ? ' (learned)' : ''}` : 'V-speeds not set (learned after first takeoff)');
-      if (this.root.activeElement !== r.v1 && this.root.activeElement !== r.vr) {
-        const a = String(vsp.v1 || ''), b = String(vsp.vr || '');
-        if (r.v1.value !== a) r.v1.value = a;
-        if (r.vr.value !== b) r.vr.value = b;
+        // Secondary
+        setText(r.score, `Score ${Math.round(m.flightScore)}/100 · Comfort ${Math.round(m.comfort)}% ${m.comfortLabel}`);
+        setText(r.comfortNote, m.comfortReason || '');
+        const vsp = m.vspeeds;
+        setText(r.vspd, vsp.vr > 0 ? `V1 ${vsp.v1} · VR ${vsp.vr}${vsp.auto ? ' (learned)' : ''}` : 'V-speeds not set (learned after first takeoff)');
+        if (this.root.activeElement !== r.v1 && this.root.activeElement !== r.vr) {
+          const a = String(vsp.v1 || ''), b = String(vsp.vr || '');
+          if (r.v1.value !== a) r.v1.value = a;
+          if (r.vr.value !== b) r.vr.value = b;
+        }
+        const L = m.landing;
+        setText(r.landing, L ? `Landing ${L.vsFpm} fpm · ${L.peakG.toFixed(1)} G · ${L.grade}${L.bounce ? ' · bounced' : ''}${L.distToDestNm != null && m.plan ? ` · ${L.distToDestNm} nm to dest` : ''}` : 'No landing yet');
+        r.btnSpoil.setAttribute('aria-pressed', String(m.spoilerArmed));
+        setText(r.btnSpoil, `Spoilers: ${m.spoilerArmed ? 'ARMED' : 'DISARMED'} (Shift+B)`);
+        setText(r.audioHint, m.audio.hint);
       }
-      const L = m.landing;
-      setText(r.landing, L ? `Landing ${L.vsFpm} fpm · ${L.peakG.toFixed(1)} G · ${L.grade}${L.bounce ? ' · bounced' : ''}${L.distToDestNm != null && m.plan ? ` · ${L.distToDestNm} nm to dest` : ''}` : 'No landing yet');
-      r.btnSpoil.setAttribute('aria-pressed', String(m.spoilerArmed));
-      setText(r.btnSpoil, `Spoilers: ${m.spoilerArmed ? 'ARMED' : 'DISARMED'} (Shift+B)`);
-      const a = m.audio;
-      setText(r.audioHint, a.hint);
       if (s && s.caps) {
         const missing = Object.entries(s.caps).filter(([k, v]) => v === false && k !== 'gearLearned').map(([k]) => k);
-        setText(r.caps, `${m.aircraft} · missing: ${missing.length ? missing.join(', ') : 'none'} · terrain: ${m.terrainStatus}`);
+        setText(r.caps, `${m.aircraft} · missing: ${missing.length ? missing.join(', ') : 'none'}${en ? ' · terrain: ' + m.terrainStatus : ''}`);
       }
-      if (this.logDirty) {
+      if (this.logDirty && en) {
         this.logDirty = false;
         r.log.textContent = '';
         for (const line of this.logLines.slice(-6)) r.log.appendChild(el('li', { text: line }));
@@ -2483,12 +2651,19 @@
       this.bus = new Bus();
       this.settings = new Settings();
       this.vspeeds = new VSpeeds();
+      this.aircraftProfile = new AircraftProfile();
+      this.profile = null;          // result of AircraftProfile.evaluate for the current aircraft
+      this.profileKey = null;
+      this.manualHud = false;       // statistics panel opened by hand on an aircraft without alerts
       this.telemetry = new Telemetry();
       this.audio = new AudioManager(this.settings, this.bus);
       this.scoring = new Scoring(this.bus);
       this.phase = new PhaseMachine(this.bus);
       this.dispatch = new Dispatch(this.bus);
-      const deps = { audio: this.audio, settings: this.settings, bus: this.bus, scoring: this.scoring, vspeeds: this.vspeeds, dispatch: this.dispatch };
+      const deps = {
+        audio: this.audio, settings: this.settings, bus: this.bus, scoring: this.scoring, vspeeds: this.vspeeds, dispatch: this.dispatch,
+        assumeRetractable: () => !!(this.profile && this.profile.assumeRetractable),
+      };
       this.callouts = new Callouts(deps);
       this.gpws = new Gpws(deps);
       this.gearmon = new TakeoffGearMonitor(deps);
@@ -2525,6 +2700,12 @@
       this._unlock = () => this.audio.unlock();
       this._swallowB = false;
     }
+
+    /** True when alerts, voices, TCAS and scoring apply to the current aircraft. */
+    get enabled() { return !!(this.profile && this.profile.enabled); }
+
+    /** Whether the panel should be shown: the saved preference for airliners, a manual toggle for everything else. */
+    hudWanted() { return this.enabled ? !!this.settings.get('hudVisible') : this.manualHud; }
 
     start() {
       if (document.body) {
@@ -2577,25 +2758,37 @@
       this._run('telemetry', () => { s = this.telemetry.read(now); });
       if (!s) { this._render(now, null); return; }
       this.snap = s;
+
+      // Which aircraft do the alerts apply to? Everything else gets statistics only.
+      const prevProfile = this.profile;
+      const prof = this.aircraftProfile.evaluate(s.aircraftKey, s.aircraftName);
+      this.profile = prof;
+      if (this.profileKey !== s.aircraftKey) this.manualHud = false;
+      const changedAircraft = this.profileKey !== s.aircraftKey;
+      this.profileKey = s.aircraftKey;
       if (s.aircraftChanged || s.teleported) this._resetModules(s.aircraftChanged ? 'aircraft' : 'teleport');
+      else if (prevProfile && prevProfile.enabled !== prof.enabled) this._resetModules('profile');
+      if ((changedAircraft || !prevProfile || prevProfile.enabled !== prof.enabled) && this.hud) this.hud.applyVisibility();
 
       this._run('phase', () => this.phase.update(s, now));
-      const phase = this.phase.phase;
-      this._run('callouts', () => this.callouts.tick(s, phase, now));
-      this._run('gpws', () => this.gpws.tick(s, phase, now));
-      this._run('gearmon', () => this.gearmon.tick(s, phase, now));
-      this._run('config', () => this.config.tick(s, phase, now));
-      this._run('approach', () => this.approach.tick(s, phase, now));
-      this._run('tcas', () => this.tcas.tick(s, now));
-      this._run('spoilers', () => this.spoilers.tick(s, phase, now));
-      this._run('scoring', () => this.scoring.observe(s, phase, s.dt, now));
-      this._run('pa', () => this.pa.tick(s));
-      this._run('debrief', () => this.debrief.tick(s, now));
-      this._run('stats', () => {
-        const l = this.leg;
-        l.maxBank = Math.max(l.maxBank || 0, Math.abs(s.bankDeg || 0));
-      });
-      this.audio.pump();
+      if (this.enabled) {
+        const phase = this.phase.phase;
+        this._run('callouts', () => this.callouts.tick(s, phase, now));
+        this._run('gpws', () => this.gpws.tick(s, phase, now));
+        this._run('gearmon', () => this.gearmon.tick(s, phase, now));
+        this._run('config', () => this.config.tick(s, phase, now));
+        this._run('approach', () => this.approach.tick(s, phase, now));
+        this._run('tcas', () => this.tcas.tick(s, now));
+        this._run('spoilers', () => this.spoilers.tick(s, phase, now));
+        this._run('scoring', () => this.scoring.observe(s, phase, s.dt, now));
+        this._run('pa', () => this.pa.tick(s));
+        this._run('debrief', () => this.debrief.tick(s, now));
+        this._run('stats', () => {
+          const l = this.leg;
+          l.maxBank = Math.max(l.maxBank || 0, Math.abs(s.bankDeg || 0));
+        });
+        this.audio.pump();
+      }
       this._render(now, s);
     }
 
@@ -2607,6 +2800,7 @@
 
     /** Active warnings, most severe first. Persistent states (terrain, gear, RA, config) stay until they clear. */
     _warnings(now) {
+      if (!this.enabled) return [];
       const w = [];
       const ra = this.tcas.ra;
       if (ra) w.push({ level: 'warning', pri: 100, text: `TCAS RA: ${ra.sense}${ra.complied ? ' (COMPLYING)' : ''}` });
@@ -2625,6 +2819,7 @@
     }
 
     _model(now, s) {
+      const en = this.enabled;
       const ra = this.tcas.ra;
       const pl = this.dispatch.plan;
       let plan = null;
@@ -2640,16 +2835,17 @@
       }
       return {
         now, snap: s, waiting: !s, phase: this.phase.phase, aircraft: s ? s.aircraftName : '',
+        enabled: en, profile: this.profile || { auto: false, reason: 'aircraft not recognised', overridden: false },
         plan, distNm: progress ? progress.remNm : null, eteMin: progress && s && s.gsKt > 120 ? (progress.remNm / s.gsKt) * 60 : null,
         flightScore: this.scoring.flight, comfort: this.scoring.comfort, comfortLabel: this.scoring.comfortLabel(),
         comfortReason: this.scoring.comfortReason,
         spoilerArmed: this.spoilers.armed,
         vspeeds: s ? this.vspeeds.get(s.aircraftKey) : { v1: 0, vr: 0, auto: false },
-        tcas: { contacts: this.tcas.contacts }, ra: ra ? { sense: ra.sense, complied: ra.complied } : null,
+        tcas: { contacts: en ? this.tcas.contacts : [] }, ra: en && ra ? { sense: ra.sense, complied: ra.complied } : null,
         landing: this.debrief.last, audio: this.audio.status(),
         warnings: this._warnings(now),
         terrainLevel: this.gpws.terrain.level, terrainMode: this.gpws.terrain.mode(), terrainStatus: this.gpws.terrain.probe.status,
-        gearUpActive: this.gearmon.active, configWarn: this.config.reasons.length > 0,
+        gearUpActive: en && this.gearmon.active, configWarn: en && this.config.reasons.length > 0,
       };
     }
 
@@ -2657,7 +2853,8 @@
       this.phase.reset(); this.callouts.reset(); this.gpws.reset(); this.gearmon.reset(); this.config.reset(); this.approach.reset();
       this.tcas.reset(); this.spoilers.reset(); this.debrief.reset();
       this.audio.cancelAll();
-      if (reason === 'aircraft') this._newLeg('aircraft');
+      this.lastAlert = null;
+      if (reason === 'aircraft' || reason === 'profile') this._newLeg(reason);
       this.bus.emit('log', { text: `Reset (${reason})` });
     }
 
@@ -2677,6 +2874,7 @@
     }
 
     _onPhase(ev) {
+      if (!this.enabled) return;
       const s = this.snap;
       if (ev.from === PHASE.PARKED && ev.to === PHASE.TAXI && this.leg.complete) this._newLeg('new flight');
       if (ev.from === PHASE.PARKED && ev.to === PHASE.TAXI && !this.leg.blockOffT) this.leg.blockOffT = Date.now();
@@ -2695,6 +2893,7 @@
     }
 
     _onLiftoff(ev) {
+      if (!this.enabled) return;
       this.leg.liftoffT = Date.now();
       const s = this.snap;
       if (s) this.vspeeds.learn(s.aircraftKey, ev.iasKt);
@@ -2706,6 +2905,7 @@
     }
 
     _onTouchdown(ev) {
+      if (!this.enabled) return;
       this.leg.landed = true;
       this.leg.touchdownT = Date.now();
       this.gearmon.disarm();
@@ -2714,6 +2914,7 @@
     }
 
     _onGoAround(ev) {
+      if (!this.enabled) return;
       this.callouts.reset();
       this.callouts.armPosRate(ev.t);   // positive-rate call is normal in a go-around
       this.gearmon.disarm();            // gear is expected down at the start of a go-around: no gear-up warning
@@ -2723,11 +2924,22 @@
     }
 
     setHudVisible(v) {
-      this.settings.set('hudVisible', !!v);
+      if (this.enabled) this.settings.set('hudVisible', !!v);
+      else this.manualHud = !!v;
       if (this.hud) {
         this.hud.applyVisibility();
         if (!v) this.hud.toast('HUD hidden · Alt+Shift+H to restore', 3000);
       }
+    }
+
+    /** Turn alerts on or off for the current aircraft, overriding the automatic airliner check. */
+    setAircraftEnabled(v) {
+      const s = this.snap;
+      if (!s || !this.profile) return;
+      if (!!v === this.profile.auto) this.aircraftProfile.setOverride(s.aircraftKey, null);
+      else this.aircraftProfile.setOverride(s.aircraftKey, !!v);
+      this.bus.emit('log', { text: `Alerts ${v ? 'enabled' : 'disabled'} for ${s.aircraftName}` });
+      if (this.snap) this.tick(performance.now());
     }
 
     _onKey(e, down) {
@@ -2741,12 +2953,13 @@
       }
       if (!down || typing || e.repeat) return;
       if (e.code === 'KeyB' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (!this.enabled) return;     // not an airliner: leave the key to GeoFS
         e.preventDefault(); e.stopImmediatePropagation();
         this._swallowB = true;
         this.spoilers.toggleArm();
       } else if (e.code === 'KeyH' && e.shiftKey && e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault(); e.stopImmediatePropagation();
-        this.setHudVisible(!this.settings.get('hudVisible'));
+        this.setHudVisible(!this.hudWanted());
       }
     }
 
@@ -2826,6 +3039,7 @@
       const s = this.snap;
       const info = {
         version: VERSION, phase: this.phase.phase, snapshot: s,
+        aircraftProfile: this.profile, alertsEnabled: this.enabled,
         multiplayerUsers: listMultiplayerUsers().length, tcasContacts: this.tcas.contacts,
         spoilers: { available: this.spoilers.available(), target: this.spoilers._target(), deployed: this.spoilers.deployed() },
         terrain: { mode: this.gpws.terrain.mode(), status: this.gpws.terrain.probe.status, level: this.gpws.terrain.level },
@@ -2841,8 +3055,8 @@
 
     audioReport() {
       const r = this.audio.report();
-      console.log(TAG, 'audio base:', r.base, 'configured:', r.configured);
-      if (console.table) console.table(r.rows.map((x) => ({ file: x.file, state: x.state })));
+      console.log(TAG, 'audio base:', r.base, '| configured:', r.configured, '| browser-speech fallback:', r.speechFallback, '| last error:', r.lastError || 'none');
+      if (console.table) console.table(r.rows.map((x) => ({ file: x.file, state: x.state, url: x.url })));
       if (r.dropped.length) console.log(TAG, 'recent items that did not play:', r.dropped);
       return r;
     }
@@ -2863,7 +3077,8 @@
       exportLog: () => suite.pirepText(),
       setDecisionHeight: (ft) => suite.settings.set('decisionHeight', Number(ft)),
       setVSpeeds: (v1, vr) => suite.setVSpeeds(Number(v1), Number(vr)),
-      toggleHud: () => suite.setHudVisible(!suite.settings.get('hudVisible')),
+      setAircraftEnabled: (v) => suite.setAircraftEnabled(!!v),
+      toggleHud: () => suite.setHudVisible(!suite.hudWanted()),
     };
   }
 
