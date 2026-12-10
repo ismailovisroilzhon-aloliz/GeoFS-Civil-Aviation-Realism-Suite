@@ -602,9 +602,7 @@
    * 5. Audio: MP3 clips from GitHub, played through a Web Audio cockpit-speaker DSP chain.
    *    Three priority bands, interruption, stale-item purging. No speechSynthesis, no synthesised tones.
    * ======================================================================== */
-
-  // >>> EDIT THIS: your GitHub repo's audio folder (raw URL, trailing slash). <<<
-  const REPO_RAW_BASE = 'https://raw.githubusercontent.com/<USERNAME>/<REPO>/main/audio/';
+  const REPO_RAW_BASE = "https://raw.githubusercontent.com/ismailovisroilzhon-aloliz/GeoFS-Civil-Aviation-Realism-Suite/main/audio";
   const AUDIO_VERSION = '1'; // bump after replacing mp3 files so browsers refetch them
 
   /** Must match generate-voices.js: lower-case, apostrophes removed, other characters become "-". */
