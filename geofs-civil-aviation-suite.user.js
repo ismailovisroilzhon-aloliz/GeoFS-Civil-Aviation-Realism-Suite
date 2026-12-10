@@ -3,8 +3,11 @@
 // @namespace    https://github.com/geofs-civil-suite
 // @version      2.1.0
 // @description  Civil aviation realism for GeoFS: GPWS with predictive terrain awareness, takeoff gear-up warning, MP3 cockpit audio through a Web Audio speaker chain, TCAS traffic, stabilised-approach monitor, spoiler arming, flight-plan dispatch and landing debrief. Telemetry only: no WebGL or shader changes.
-// @author       GeoFS Civil Suite
-// @match        https://*.geo-fs.com/geofs.php*
+// @author       ismailovisroilzhon-aloliz
+// @license      MIT
+// @match        https://www.geo-fs.com/geofs.php*
+// @match        https://geo-fs.com/geofs.php*
+// @match        https://beta.geo-fs.com/geofs.php*
 // @run-at       document-idle
 // @noframes
 // @grant        none
